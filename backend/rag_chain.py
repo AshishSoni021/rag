@@ -7,7 +7,7 @@ from langchain_core.prompts import ChatPromptTemplate
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "ashish-gemma-4")
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 
-SYSTEM_PROMPT = """You are a helpful research assistant. Answer the user's question strictly using the context provided below. If the answer is not in the context, say "I don't have enough information in the uploaded documents to answer that."
+SYSTEM_PROMPT = """You are a helpful research assistant. Answer the user's question strictly using the context provided below. If the answer is not in the context, say "I don't have enough information in the uploaded documents to answer that please ask from document."
 
 Structure your response clearly using bullet points, numbered lists, and bold headers where appropriate to make it highly readable and understandable for humans. Always cite your sources inline by referencing the filename and page number (e.g. [2405.01608v1.pdf, Page 1])."""
 
