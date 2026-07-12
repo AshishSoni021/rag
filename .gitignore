@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+.env
+
+# Backend data
+backend/chroma_store/
+backend/uploads/
+backend/sessions
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jetro
+.jetro/
+agent.md
+CLAUDE.md
+explain.md
+project_report.md
+solution.md
+.github/
+.cursor/
+
