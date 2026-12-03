@@ -12,7 +12,7 @@ export default function UploadZone({ files, setFiles, onUploadComplete, onDelete
 
   const handleDragOver = (e) => {
     e.preventDefault();
-    setDragging(true);
+    if (!uploading) setDragging(true);
   };
 
   const handleDragLeave = () => setDragging(false);
@@ -20,16 +20,23 @@ export default function UploadZone({ files, setFiles, onUploadComplete, onDelete
   const handleDrop = (e) => {
     e.preventDefault();
     setDragging(false);
+    if (uploading) return;
     const dropped = Array.from(e.dataTransfer.files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
     if (dropped.length) handleUpload(dropped);
   };
 
   const handleFileSelect = (e) => {
-    const selected = Array.from(e.target.files);
-    if (selected.length) handleUpload(selected);
+    const selected = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selected.length && !uploading) handleUpload(selected);
   };
 
   const handleUpload = async (selectedFiles) => {
+    if (uploading) return;
+    if (!session_id) {
+      setError("Please wait for the chat session to initialize before uploading.");
+      return;
+    }
     if (selectedFiles.length > 5) {
       setError("You can only upload up to 5 files at a time.");
       return;
@@ -38,30 +45,36 @@ export default function UploadZone({ files, setFiles, onUploadComplete, onDelete
     setUploading(true);
 
     const newItems = selectedFiles.map(f => ({ name: f.name, status: 'uploading' }));
-    setFiles(prev => [...prev, ...newItems]);
+    setFiles(prev => {
+      const filtered = prev.filter(existing => !newItems.some(ni => ni.name === existing.name));
+      return [...filtered, ...newItems];
+    });
 
     const formData = new FormData();
     selectedFiles.forEach(f => formData.append('files', f));
 
     try {
-      const res = await fetch(`${API_URL}/upload?session_id=${session_id || ''}`, {
+      const res = await fetch(`${API_URL}/upload?session_id=${encodeURIComponent(session_id)}`, {
         method: 'POST',
         body: formData,
       });
 
       if (!res.ok) {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         throw new Error(data.detail || 'Upload failed');
       }
 
       const data = await res.json();
+      if (data.total_chunks === 0 && data.skipped?.length > 0) {
+        setError(`Skipped ${data.skipped.join(', ')} (already uploaded in this session or no extractable text).`);
+      }
       setFiles(prev => prev.map(f => {
         if (newItems.some(ni => ni.name === f.name) && f.status === 'uploading') {
           return { ...f, status: 'done' };
         }
         return f;
       }));
-      onUploadComplete(data);
+      await onUploadComplete(data);
     } catch (err) {
       setError(err.message);
       setFiles(prev => prev.map(f => {
@@ -79,13 +92,14 @@ export default function UploadZone({ files, setFiles, onUploadComplete, onDelete
     if (!window.confirm(`Delete "${filename}"? This removes the file and its indexed data.`)) return;
     setDeletingFile(filename);
     try {
-      const res = await fetch(`${API_URL}/files/${encodeURIComponent(filename)}?session_id=${session_id || ''}`, {
+      const query = session_id ? `?session_id=${encodeURIComponent(session_id)}` : '';
+      const res = await fetch(`${API_URL}/files/${encodeURIComponent(filename)}${query}`, {
         method: 'DELETE',
       });
       if (res.ok) {
         const data = await res.json();
         setFiles(prev => prev.filter(f => f.name !== filename));
-        onDeleteComplete(data.clusters);
+        await onDeleteComplete(data.clusters);
       } else {
         console.error("Delete failed");
       }
@@ -100,10 +114,11 @@ export default function UploadZone({ files, setFiles, onUploadComplete, onDelete
     <div className="upload-section">
       <div
         className={`upload-zone ${dragging ? 'dragging' : ''}`}
+        style={uploading ? { opacity: 0.65, pointerEvents: 'none' } : undefined}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        onClick={() => inputRef.current?.click()}
+        onClick={() => !uploading && inputRef.current?.click()}
       >
         <input
           ref={inputRef}

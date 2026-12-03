@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { MessageSquare, Send, FileText, Bot, User, Upload, Search, Zap, Plus, Trash2, FolderOpen, Edit3 } from 'lucide-react';
 
 const API_URL = 'http://localhost:8000';
@@ -13,31 +13,54 @@ const escapeHTML = (str) => {
     .replace(/'/g, '&#039;');
 };
 
+const formatInlineMarkdown = (text) => {
+  let out = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  out = out.replace(/`([^`]+)`/g, '<code style="background:rgba(124,92,252,0.15);padding:1px 6px;border-radius:4px;font-size:0.82em;font-family:monospace;">$1</code>');
+  return out;
+};
+
 const formatMessageContent = (text) => {
   if (!text) return '';
-  
-  let html = escapeHTML(text);
-  
-  // 1. Bold: **text**
-  html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  
-  // 2. Inline code: `text`
-  html = html.replace(/`([^`]+)`/g, '<code style="background:rgba(124,92,252,0.15);padding:1px 6px;border-radius:4px;font-size:0.82em;font-family:monospace;">$1</code>');
 
-  // 3. Parse line-by-line for lists and headers
-  const lines = html.split('\n');
+  const html = escapeHTML(text);
+  const lines = html.split(/\r?\n/);
   let inUl = false;
   let inOl = false;
+  let inCodeBlock = false;
+  let codeLines = [];
   const out = [];
+
+  const closeLists = () => {
+    if (inUl) { out.push('</ul>'); inUl = false; }
+    if (inOl) { out.push('</ol>'); inOl = false; }
+  };
 
   for (const line of lines) {
     const trimmed = line.trim();
 
-    // Headers: ### or ##
-    if (/^#{1,3}\s+/.test(trimmed)) {
-      if (inUl) { out.push('</ul>'); inUl = false; }
-      if (inOl) { out.push('</ol>'); inOl = false; }
-      const content = trimmed.replace(/^#{1,3}\s+/, '');
+    if (trimmed.startsWith('```')) {
+      closeLists();
+      if (!inCodeBlock) {
+        inCodeBlock = true;
+        codeLines = [];
+      } else {
+        out.push(`<pre style="background:rgba(15,23,42,0.75);padding:10px 12px;border-radius:8px;overflow-x:auto;font-size:0.8em;margin:0.4rem 0;border:1px solid var(--border-color);"><code>${codeLines.join('\n')}</code></pre>`);
+        inCodeBlock = false;
+        codeLines = [];
+      }
+      continue;
+    }
+
+    if (inCodeBlock) {
+      codeLines.push(line);
+      continue;
+    }
+
+    // Headers: # through ######
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      closeLists();
+      const content = formatInlineMarkdown(trimmed.replace(/^#{1,6}\s+/, ''));
       out.push(`<p style="font-weight:600;font-size:0.95em;margin:0.6rem 0 0.3rem;color:var(--text-primary);">${content}</p>`);
       continue;
     }
@@ -46,7 +69,7 @@ const formatMessageContent = (text) => {
     if (/^[*-]\s+/.test(trimmed)) {
       if (inOl) { out.push('</ol>'); inOl = false; }
       if (!inUl) { inUl = true; out.push('<ul style="margin:0.25rem 0 0.5rem 1.25rem;list-style:disc;">'); }
-      out.push(`<li style="margin-bottom:0.2rem;">${trimmed.replace(/^[*-]\s+/, '')}</li>`);
+      out.push(`<li style="margin-bottom:0.2rem;">${formatInlineMarkdown(trimmed.replace(/^[*-]\s+/, ''))}</li>`);
       continue;
     }
 
@@ -54,23 +77,24 @@ const formatMessageContent = (text) => {
     if (/^\d+\.\s+/.test(trimmed)) {
       if (inUl) { out.push('</ul>'); inUl = false; }
       if (!inOl) { inOl = true; out.push('<ol style="margin:0.25rem 0 0.5rem 1.25rem;">'); }
-      out.push(`<li style="margin-bottom:0.2rem;">${trimmed.replace(/^\d+\.\s+/, '')}</li>`);
+      out.push(`<li style="margin-bottom:0.2rem;">${formatInlineMarkdown(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
       continue;
     }
 
     // Regular line — close any open lists
-    if (inUl) { out.push('</ul>'); inUl = false; }
-    if (inOl) { out.push('</ol>'); inOl = false; }
+    closeLists();
 
     if (trimmed === '') {
       out.push('<div style="height:6px;"></div>');
     } else {
-      out.push(`<p style="margin-bottom:0.35rem;line-height:1.6;">${line}</p>`);
+      out.push(`<p style="margin-bottom:0.35rem;line-height:1.6;">${formatInlineMarkdown(line)}</p>`);
     }
   }
 
-  if (inUl) out.push('</ul>');
-  if (inOl) out.push('</ol>');
+  if (inCodeBlock) {
+    out.push(`<pre style="background:rgba(15,23,42,0.75);padding:10px 12px;border-radius:8px;overflow-x:auto;font-size:0.8em;margin:0.4rem 0;border:1px solid var(--border-color);"><code>${codeLines.join('\n')}</code></pre>`);
+  }
+  closeLists();
   return out.join('');
 };
 
@@ -83,9 +107,24 @@ export default function ChatWindow({ hasDocuments, activeSessionId, setActiveSes
   const [renameTitle, setRenameTitle] = useState('');
   const [showSidebar, setShowSidebar] = useState(true);
   const messagesEndRef = useRef(null);
+  const activeSessionRef = useRef(activeSessionId);
+  activeSessionRef.current = activeSessionId;
+
+  const handleCreateSession = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/sessions`, { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setSessions(prev => [data, ...prev]);
+        setActiveSessionId(data.id);
+      }
+    } catch (err) {
+      console.error("Failed to create session:", err);
+    }
+  }, [setActiveSessionId]);
 
   // Load sessions list from disk
-  const loadSessions = async (selectLatest = false) => {
+  const loadSessions = useCallback(async (selectLatest = false) => {
     try {
       const res = await fetch(`${API_URL}/sessions`);
       if (res.ok) {
@@ -93,22 +132,22 @@ export default function ChatWindow({ hasDocuments, activeSessionId, setActiveSes
         const loaded = data.sessions || [];
         setSessions(loaded);
         if (loaded.length > 0) {
-          if (selectLatest || !activeSessionId) {
+          if (selectLatest || !activeSessionRef.current) {
             setActiveSessionId(loaded[0].id);
           }
         } else {
-          handleCreateSession();
+          await handleCreateSession();
         }
       }
     } catch (err) {
       console.error("Failed to load sessions:", err);
     }
-  };
+  }, [handleCreateSession, setActiveSessionId]);
 
   // Initial load
   useEffect(() => {
     loadSessions();
-  }, []);
+  }, [loadSessions]);
 
   // Fetch message log when active session changes
   useEffect(() => {
@@ -129,19 +168,6 @@ export default function ChatWindow({ hasDocuments, activeSessionId, setActiveSes
       setMessages([]);
     }
   }, [activeSessionId]);
-
-  const handleCreateSession = async () => {
-    try {
-      const res = await fetch(`${API_URL}/sessions`, { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        setSessions(prev => [data, ...prev]);
-        setActiveSessionId(data.id);
-      }
-    } catch (err) {
-      console.error("Failed to create session:", err);
-    }
-  };
 
   const handleDeleteSession = async (e, id) => {
     e.stopPropagation();
@@ -219,18 +245,22 @@ export default function ChatWindow({ hasDocuments, activeSessionId, setActiveSes
     setMessages(prev => [...prev, { role: 'assistant', content: '', sources: [] }]);
 
     try {
+      const cleanHistory = messages
+        .filter(m => m.content && !m.content.startsWith('Error: '))
+        .map(m => ({ role: m.role, content: m.content }));
+
       const response = await fetch(`${API_URL}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query,
-          history: messages.map(m => ({ role: m.role, content: m.content })),
+          history: cleanHistory,
           session_id: activeSessionId
         }),
       });
 
       if (!response.ok) {
-        const data = await response.json();
+        const data = await response.json().catch(() => ({}));
         throw new Error(data.detail || 'Chat request failed');
       }
 
@@ -238,64 +268,73 @@ export default function ChatWindow({ hasDocuments, activeSessionId, setActiveSes
       const decoder = new TextDecoder();
       let buffer = '';
 
+      const processLine = (line) => {
+        if (!line.startsWith('data: ')) return;
+        try {
+          const payload = JSON.parse(line.slice(6));
+
+          if (payload.token) {
+            setMessages(prev => {
+              const updated = [...prev];
+              const idx = updated.length - 1;
+              if (idx >= 0 && updated[idx].role === 'assistant') {
+                updated[idx] = {
+                  ...updated[idx],
+                  content: updated[idx].content + payload.token
+                };
+              }
+              return updated;
+            });
+          }
+
+          if (payload.sources) {
+            setMessages(prev => {
+              const updated = [...prev];
+              const idx = updated.length - 1;
+              if (idx >= 0 && updated[idx].role === 'assistant') {
+                updated[idx] = {
+                  ...updated[idx],
+                  sources: payload.sources
+                };
+              }
+              return updated;
+            });
+          }
+
+          if (payload.error) {
+            setMessages(prev => {
+              const updated = [...prev];
+              const idx = updated.length - 1;
+              if (idx >= 0 && updated[idx].role === 'assistant') {
+                updated[idx] = {
+                  ...updated[idx],
+                  content: `Error: ${payload.error}`
+                };
+              }
+              return updated;
+            });
+          }
+        } catch {
+          // skip malformed data lines
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
+        const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
-
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const payload = JSON.parse(line.slice(6));
+          processLine(line);
+        }
+      }
 
-              if (payload.token) {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const idx = updated.length - 1;
-                  if (idx >= 0 && updated[idx].role === 'assistant') {
-                    updated[idx] = {
-                      ...updated[idx],
-                      content: updated[idx].content + payload.token
-                    };
-                  }
-                  return updated;
-                });
-              }
-
-              if (payload.sources) {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const idx = updated.length - 1;
-                  if (idx >= 0 && updated[idx].role === 'assistant') {
-                    updated[idx] = {
-                      ...updated[idx],
-                      sources: payload.sources
-                    };
-                  }
-                  return updated;
-                });
-              }
-
-              if (payload.error) {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const idx = updated.length - 1;
-                  if (idx >= 0 && updated[idx].role === 'assistant') {
-                    updated[idx] = {
-                      ...updated[idx],
-                      content: `Error: ${payload.error}`
-                    };
-                  }
-                  return updated;
-                });
-              }
-            } catch {
-              // skip malformed data lines
-            }
-          }
+      buffer += decoder.decode();
+      if (buffer) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
         }
       }
     } catch (err) {

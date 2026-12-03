@@ -2,10 +2,11 @@ import os
 import json
 import httpx
 from langchain_ollama import ChatOllama
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "ashish-gemma-4")
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+_thinking_cache: dict[str, bool] = {}
 
 SYSTEM_PROMPT = """You are a helpful research assistant. Answer the user's question strictly using the context provided below. If the answer is not in the context, say "I don't have enough information in the uploaded documents to answer that please ask from document."
 
@@ -19,18 +20,67 @@ Question: {question}
 Instruction: Answer strictly using the context provided. Cite the source filename and page number for each piece of information you use."""
 
 
-def check_ollama() -> tuple[bool, str]:
-    """Check if Ollama is running and accessible."""
+def get_installed_models() -> list[str]:
+    """Return installed Ollama model names, or an empty list if unreachable."""
     try:
         resp = httpx.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
         if resp.status_code == 200:
-            return True, "Ollama is running."
-        return False, f"Ollama returned status {resp.status_code}."
+            return [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+    except Exception:
+        pass
+    return []
+
+
+def _is_model_installed(model_name: str, installed_models: list[str]) -> bool:
+    """Match exact model name or implicit ':latest' tag."""
+    return model_name in installed_models or f"{model_name}:latest" in installed_models
+
+
+def resolve_default_model() -> str:
+    """Resolve DEFAULT_MODEL against installed Ollama models, falling back to first available."""
+    installed = get_installed_models()
+    if not installed:
+        return DEFAULT_MODEL
+    if DEFAULT_MODEL in installed:
+        return DEFAULT_MODEL
+    if f"{DEFAULT_MODEL}:latest" in installed:
+        return f"{DEFAULT_MODEL}:latest"
+    return installed[0]
+
+
+def _model_supports_thinking(model_name: str) -> bool:
+    """Check and cache whether an Ollama model advertises the 'thinking' capability."""
+    if model_name in _thinking_cache:
+        return _thinking_cache[model_name]
+    supports = False
+    try:
+        resp = httpx.post(f"{OLLAMA_BASE_URL}/api/show", json={"model": model_name}, timeout=5)
+        if resp.status_code == 200:
+            supports = "thinking" in resp.json().get("capabilities", [])
+    except Exception:
+        pass
+    _thinking_cache[model_name] = supports
+    return supports
+
+
+def check_ollama(model_name: str | None = None) -> tuple[bool, str]:
+    """Check if Ollama is running and optionally verify that model_name is installed."""
+    try:
+        resp = httpx.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
+        if resp.status_code != 200:
+            return False, f"Ollama returned status {resp.status_code}."
+        models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+        if model_name and models and not _is_model_installed(model_name, models):
+            return False, (
+                f"Model '{model_name}' is not installed in Ollama. "
+                f"Available models: {', '.join(models)}"
+            )
+        return True, "Ollama is running."
     except httpx.ConnectError:
         return False, (
             "Cannot connect to Ollama. Please make sure Ollama is running "
             f"(expected at {OLLAMA_BASE_URL}). "
-            f"Install it from https://ollama.com, then run: ollama pull {DEFAULT_MODEL}"
+            f"Install it from https://ollama.com, then run: ollama pull {model_name or DEFAULT_MODEL}"
         )
     except Exception as e:
         return False, f"Error checking Ollama: {e}"
@@ -38,11 +88,15 @@ def check_ollama() -> tuple[bool, str]:
 
 def get_llm(model_name: str | None = None) -> ChatOllama:
     """Create a ChatOllama instance for the specified model."""
-    return ChatOllama(
-        model=model_name or DEFAULT_MODEL,
-        base_url=OLLAMA_BASE_URL,
-        temperature=0.1,
-    )
+    target_model = model_name or DEFAULT_MODEL
+    kwargs = {
+        "model": target_model,
+        "base_url": OLLAMA_BASE_URL,
+        "temperature": 0.1,
+    }
+    if _model_supports_thinking(target_model):
+        kwargs["reasoning"] = False
+    return ChatOllama(**kwargs)
 
 
 def _format_context(chunks: list[dict]) -> str:
@@ -67,7 +121,7 @@ def _format_sources(chunks: list[dict]) -> list[dict]:
     return sources
 
 
-def condense_query(query: str, history: list[dict], model_name: str | None = None) -> str:
+async def condense_query(query: str, history: list[dict], model_name: str | None = None) -> str:
     """Rephrase the follow-up query and history into a standalone search query."""
     if not history:
         return query
@@ -90,8 +144,10 @@ Standalone Question:"""
 
     try:
         llm = get_llm(model_name)
-        response = llm.invoke(condense_prompt)
+        response = await llm.ainvoke(condense_prompt)
         condensed = response.content.strip()
+        if not condensed:
+            return query
         print(f"[RAG] Rephrased '{query}' -> '{condensed}'")
         return condensed
     except Exception as e:
@@ -99,7 +155,7 @@ Standalone Question:"""
         return query
 
 
-async def stream_response(query: str, retrieved_chunks: list[dict], model_name: str | None = None, history: list[dict] = None, session_id: str | None = None):
+async def stream_response(query: str, retrieved_chunks: list[dict], model_name: str | None = None, history: list[dict] | None = None, session_id: str | None = None):
     """Async generator that yields SSE events: tokens + final sources."""
     context = _format_context(retrieved_chunks)
     sources = _format_sources(retrieved_chunks)
@@ -108,18 +164,17 @@ async def stream_response(query: str, retrieved_chunks: list[dict], model_name: 
     try:
         llm = get_llm(model_name)
 
-        # Build conversation history message list
-        prompt_messages = [("system", SYSTEM_PROMPT)]
+        # Build message objects directly so literal braces in code/text never trigger template formatting errors
+        messages = [SystemMessage(content=SYSTEM_PROMPT)]
         if history:
             for msg in history:
-                role = "human" if msg["role"] == "user" else "ai"
-                prompt_messages.append((role, msg["content"]))
-        
-        # Add final human message with retrieved context
-        prompt_messages.append(("human", RAG_TEMPLATE))
+                if msg.get("role") == "user":
+                    messages.append(HumanMessage(content=msg.get("content", "")))
+                else:
+                    messages.append(AIMessage(content=msg.get("content", "")))
 
-        prompt = ChatPromptTemplate.from_messages(prompt_messages)
-        messages = prompt.format_messages(context=context, question=query)
+        final_prompt = RAG_TEMPLATE.replace("{context}", context).replace("{question}", query)
+        messages.append(HumanMessage(content=final_prompt))
 
         # Stream tokens
         async for chunk in llm.astream(messages):
@@ -137,21 +192,18 @@ async def stream_response(query: str, retrieved_chunks: list[dict], model_name: 
             "data": json.dumps({"sources": sources}),
         }
 
-        # Accumulate the final answer text
+        # Accumulate the final answer text and persist to session JSON
         assistant_text = "".join(full_response_tokens)
-
-        # 1. Update session JSON file on disk
-        if session_id:
+        if session_id and assistant_text.strip():
             try:
-                BACKEND_DIR = os.path.dirname(__file__)
-                sessions_dir = os.path.join(BACKEND_DIR, "sessions")
-                session_path = os.path.join(sessions_dir, f"{session_id}.json")
+                backend_dir = os.path.dirname(__file__)
+                session_path = os.path.join(backend_dir, "sessions", f"{session_id}.json")
                 if os.path.exists(session_path):
                     with open(session_path, "r", encoding="utf-8") as sf:
                         sdata = json.load(sf)
-                    
+
                     is_first_msg = len(sdata.get("messages", [])) == 0
-                    
+
                     sdata.setdefault("messages", []).append({
                         "role": "user",
                         "content": query
@@ -161,56 +213,16 @@ async def stream_response(query: str, retrieved_chunks: list[dict], model_name: 
                         "content": assistant_text,
                         "sources": sources
                     })
-                    
-                    # Auto update title if first message
+
                     if is_first_msg:
                         raw_title = query.strip()
-                        if len(raw_title) > 35:
-                            sdata["title"] = raw_title[:35] + "..."
-                        else:
-                            sdata["title"] = raw_title
-                            
+                        sdata["title"] = raw_title[:35] + "..." if len(raw_title) > 35 else raw_title
+
                     with open(session_path, "w", encoding="utf-8") as sf:
                         json.dump(sdata, sf, ensure_ascii=False, indent=2)
                     print(f"[SESSIONS] Saved message turn to session: {session_id}")
             except Exception as se:
                 print(f"[SESSIONS ERROR] Failed to save message turn to disk: {se}")
-
-        # 2. Index this chat turn into ChromaDB for long-term episodic RAG memory!
-        try:
-            from embeddings import get_embedding_model
-            from vectorstore import index_chunks
-            import uuid
-            
-            mem_text = f"User Question: {query}\nAI Answer: {assistant_text}"
-            emb_model = get_embedding_model()
-            emb = emb_model.embed_query(mem_text)
-            
-            # Find the title of this session for metadata referencing
-            session_title = "Chat History"
-            if session_id:
-                sessions_dir = os.path.join(os.path.dirname(__file__), "sessions")
-                session_path = os.path.join(sessions_dir, f"{session_id}.json")
-                if os.path.exists(session_path):
-                    with open(session_path, "r", encoding="utf-8") as sf:
-                        sdata = json.load(sf)
-                        session_title = sdata.get("title", "Chat History")
-
-            chunk = {
-                "id": f"chat-{uuid.uuid4()}",
-                "text": mem_text,
-                "embedding": emb,
-                "metadata": {
-                    "source": f"Chat Session: {session_title}",
-                    "type": "chat",
-                    "session_id": session_id,
-                    "page": 1
-                }
-            }
-            index_chunks([chunk])
-            print(f"[MEMORY] Indexed chat turn for long-term memory. Title: '{session_title}'")
-        except Exception as me:
-            print(f"[MEMORY ERROR] Failed to index chat turn: {me}")
 
     except Exception as e:
         error_msg = str(e)

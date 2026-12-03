@@ -1,5 +1,9 @@
 import os
+
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 import chromadb
+from chromadb.config import Settings
 from embeddings import get_embedding_model
 
 CHROMA_DIR = os.path.join(os.path.dirname(__file__), "chroma_store")
@@ -10,10 +14,13 @@ _collection = None
 
 
 def init_collection():
-    """Initialize or load the persistent ChromaDB collection."""
+    """Initialize or load the persistent ChromaDB collection (offline, telemetry disabled)."""
     global _client, _collection
     os.makedirs(CHROMA_DIR, exist_ok=True)
-    _client = chromadb.PersistentClient(path=CHROMA_DIR)
+    _client = chromadb.PersistentClient(
+        path=CHROMA_DIR,
+        settings=Settings(anonymized_telemetry=False),
+    )
     _collection = _client.get_or_create_collection(
         name=COLLECTION_NAME,
         metadata={"hnsw:space": "cosine"},
@@ -50,26 +57,36 @@ def search(query_text: str, k: int = 4, session_id: str | None = None) -> list[d
     Returns list of {text, metadata} dicts.
     """
     collection = get_collection()
-    if collection.count() == 0:
+    total_count = collection.count()
+    if total_count == 0:
+        return []
+
+    where_clause = {"session_id": session_id} if session_id else None
+    if where_clause:
+        matching = collection.get(where=where_clause, include=[])
+        available = len(matching.get("ids", []))
+    else:
+        available = total_count
+
+    if available == 0:
         return []
 
     model = get_embedding_model()
     query_embedding = model.embed_query(query_text)
 
-    # Filter by session_id metadata if provided
-    where_clause = None
-    if session_id:
-        where_clause = {"session_id": session_id}
-
     results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=min(k, collection.count()),
+        n_results=min(k, available),
         where=where_clause,
         include=["documents", "metadatas"],
     )
 
+    docs = (results.get("documents") or [[]])[0]
+    metas = (results.get("metadatas") or [[]])[0]
     output = []
-    for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+    for doc, meta in zip(docs, metas):
+        if meta and meta.get("type") == "chat":
+            continue
         output.append({"text": doc, "metadata": meta})
     return output
 
@@ -77,9 +94,10 @@ def search(query_text: str, k: int = 4, session_id: str | None = None) -> list[d
 def clear_collection():
     """Delete all data from the collection (used for re-uploads)."""
     global _collection
-    if _client is not None:
-        _client.delete_collection(COLLECTION_NAME)
-        _collection = _client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            metadata={"hnsw:space": "cosine"},
-        )
+    if _client is None:
+        init_collection()
+    _client.delete_collection(COLLECTION_NAME)
+    _collection = _client.get_or_create_collection(
+        name=COLLECTION_NAME,
+        metadata={"hnsw:space": "cosine"},
+    )

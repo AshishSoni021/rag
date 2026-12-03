@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Sparkles, Database, MessageSquare, Cpu, Settings, RefreshCw, Trash2, Loader2 } from 'lucide-react';
+import { Sparkles, Database, Cpu, Settings, RefreshCw, Trash2, Loader2 } from 'lucide-react';
 import UploadZone from './components/UploadZone';
 import ClusterPlot from './components/ClusterPlot';
 import ChatWindow from './components/ChatWindow';
@@ -24,6 +24,10 @@ export default function App() {
   // Load existing clusters and files when activeSessionId or resetKey changes
   useEffect(() => {
     if (!activeSessionId) {
+      setClusters([]);
+      setFiles([]);
+      setTotalChunks(0);
+      setHasDocuments(false);
       setInitialLoading(false);
       return;
     }
@@ -37,7 +41,7 @@ export default function App() {
         if (clustersRes.ok && filesRes.ok) {
           const clusterData = await clustersRes.json();
           const fileData = await filesRes.json();
-          
+
           setClusters(clusterData.clusters || []);
           const loadedFiles = (fileData.files || []).map(f => ({ name: f.name, chunks: f.chunks, status: 'done' }));
           setFiles(loadedFiles);
@@ -53,9 +57,15 @@ export default function App() {
     loadState();
   }, [activeSessionId, resetKey]);
 
-  const handleUploadComplete = async (data) => {
-    setClusters(data.clusters || []);
-    setHasDocuments(true);
+  // Keep reclusterK clamped within valid bounds whenever cluster count changes
+  useEffect(() => {
+    if (clusters.length > 0) {
+      setReclusterK(prev => Math.max(1, Math.min(prev, clusters.length)));
+    }
+  }, [clusters.length]);
+
+  const syncSessionFiles = async (fallbackClusters) => {
+    if (!activeSessionId) return;
     try {
       const res = await fetch(`${API_URL}/files?session_id=${activeSessionId}`);
       if (res.ok) {
@@ -63,26 +73,25 @@ export default function App() {
         const loadedFiles = (fileData.files || []).map(f => ({ name: f.name, chunks: f.chunks, status: 'done' }));
         setFiles(loadedFiles);
         setTotalChunks(loadedFiles.reduce((sum, f) => sum + f.chunks, 0));
+        setHasDocuments(loadedFiles.length > 0);
+        return;
       }
     } catch (err) {
-      console.error("Failed to sync files after upload:", err);
+      console.error("Failed to sync files:", err);
     }
+    setHasDocuments((fallbackClusters || []).length > 0);
+  };
+
+  const handleUploadComplete = async (data) => {
+    const nextClusters = data.clusters || [];
+    setClusters(nextClusters);
+    await syncSessionFiles(nextClusters);
   };
 
   const handleDeleteComplete = async (updatedClusters) => {
-    setClusters(updatedClusters || []);
-    setHasDocuments(updatedClusters.length > 0);
-    try {
-      const res = await fetch(`${API_URL}/files?session_id=${activeSessionId}`);
-      if (res.ok) {
-        const fileData = await res.json();
-        const loadedFiles = (fileData.files || []).map(f => ({ name: f.name, chunks: f.chunks, status: 'done' }));
-        setFiles(loadedFiles);
-        setTotalChunks(loadedFiles.reduce((sum, f) => sum + f.chunks, 0));
-      }
-    } catch (err) {
-      console.error("Failed to sync files after delete:", err);
-    }
+    const nextClusters = updatedClusters || [];
+    setClusters(nextClusters);
+    await syncSessionFiles(nextClusters);
   };
 
   const handleRecluster = async () => {
@@ -115,6 +124,7 @@ export default function App() {
       });
       if (res.ok) {
         setClusters([]);
+        setFiles([]);
         setTotalChunks(0);
         setHasDocuments(false);
         setActiveSessionId(null);

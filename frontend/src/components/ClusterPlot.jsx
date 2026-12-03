@@ -16,7 +16,7 @@ function CustomTooltip({ active, payload }) {
   return (
     <div className="cluster-tooltip">
       <div className="label">{data.name}</div>
-      <div className="detail">Cluster {data.cluster}</div>
+      <div className="detail">Cluster {data.cluster + 1}</div>
     </div>
   );
 }
@@ -36,17 +36,30 @@ export default function ClusterPlot({ clusters }) {
   }
 
   // Get unique cluster IDs for legend
-  const uniqueClusters = [...new Set(clusters.map(c => c.cluster))].sort();
+  const uniqueClusters = [...new Set(clusters.map(c => c.cluster))].sort((a, b) => a - b);
+
+  // Pad axis domains so single-document (0, 0) or collinear 2-document points center cleanly
+  const xs = clusters.map(c => c.x);
+  const ys = clusters.map(c => c.y);
+  const xMin = Math.min(...xs);
+  const xMax = Math.max(...xs);
+  const yMin = Math.min(...ys);
+  const yMax = Math.max(...ys);
+  const xPad = xMax === xMin ? 1 : (xMax - xMin) * 0.25;
+  const yPad = yMax === yMin ? 1 : (yMax - yMin) * 0.25;
+  const xDomain = [xMin - xPad, xMax + xPad];
+  const yDomain = [yMin - yPad, yMax + yPad];
 
   return (
     <div className="cluster-section">
       <div className="cluster-plot-container">
-        <ResponsiveContainer width="100%" height="100%">
-          <ScatterChart margin={{ top: 10, right: 10, bottom: 10, left: 10 }}>
+        <ResponsiveContainer width="100%" height={240}>
+          <ScatterChart margin={{ top: 20, right: 30, bottom: 24, left: 30 }}>
             <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" />
             <XAxis
               type="number"
               dataKey="x"
+              domain={xDomain}
               tick={false}
               axisLine={{ stroke: 'var(--border-color)' }}
               tickLine={false}
@@ -54,12 +67,13 @@ export default function ClusterPlot({ clusters }) {
             <YAxis
               type="number"
               dataKey="y"
+              domain={yDomain}
               tick={false}
               axisLine={{ stroke: 'var(--border-color)' }}
               tickLine={false}
             />
             <Tooltip content={<CustomTooltip />} cursor={false} />
-            <Scatter data={clusters} fill="var(--accent-primary)">
+            <Scatter data={clusters} fill="var(--accent-primary)" isAnimationActive={false}>
               {clusters.map((entry, index) => (
                 <Cell
                   key={index}
@@ -82,7 +96,7 @@ export default function ClusterPlot({ clusters }) {
               className="legend-dot"
               style={{ background: CLUSTER_COLORS[id % CLUSTER_COLORS.length] }}
             />
-            Cluster {id}
+            Cluster {id + 1}
           </div>
         ))}
       </div>

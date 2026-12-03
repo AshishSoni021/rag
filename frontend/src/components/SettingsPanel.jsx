@@ -5,13 +5,17 @@ const API_URL = 'http://localhost:8000';
 
 export default function SettingsPanel({ onClose }) {
   const [modelName, setModelName] = useState('');
+  const [availableModels, setAvailableModels] = useState([]);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
     fetch(`${API_URL}/settings`)
       .then(res => res.json())
-      .then(data => setModelName(data.model_name || ''))
+      .then(data => {
+        setModelName(data.model_name || '');
+        setAvailableModels(data.available_models || []);
+      })
       .catch(() => {});
   }, []);
 
@@ -49,17 +53,25 @@ export default function SettingsPanel({ onClose }) {
           <div className="settings-input-row">
             <input
               type="text"
+              list="ollama-models"
               value={modelName}
               onChange={(e) => setModelName(e.target.value)}
-              placeholder="e.g. llama3.1:8b, mistral, qwen2.5"
+              placeholder="e.g. qwen3.5-9b:latest, llama3.1:8b"
               className="settings-input"
             />
+            <datalist id="ollama-models">
+              {availableModels.map(m => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
             <button className="settings-save" onClick={handleSave} disabled={saving}>
               {saved ? <Check style={{ width: 14, height: 14 }} /> : <Save style={{ width: 14, height: 14 }} />}
             </button>
           </div>
           <span className="settings-hint">
-            Must be pulled locally via <code>ollama pull model_name</code>
+            {availableModels.length > 0
+              ? `Installed: ${availableModels.join(', ')}`
+              : <>Must be pulled locally via <code>ollama pull model_name</code></>}
           </span>
         </label>
       </div>
